@@ -1328,7 +1328,7 @@ function getStackIsle(stackEl) {
 }
 
 function getFrontRank(stackEl) {
-	const rank = parseInt(stackEl?.dataset.frontRank, 10);
+	const rank = parseFloat(stackEl?.dataset.frontRank);
 	return Number.isFinite(rank) ? rank : 0;
 }
 
@@ -1364,10 +1364,10 @@ export function reorderFrontAgainst(movedEl, targetEl, clientY) {
 	if (!movedEl.classList.contains("hay-stack--bay-front")) return false;
 	if (!bayStack.contains(targetEl)) return false;
 
-	const rect = targetEl.getBoundingClientRect();
-	const placeBehind = clientY < rect.top + rect.height / 2;
+	const fronts = listBayFrontStacks(bayStack).sort((a, b) => getFrontRank(a) - getFrontRank(b));
+	const placeBefore = resolvePlaceBefore(movedEl, targetEl, clientY, fronts);
 	const targetRank = getFrontRank(targetEl);
-	setFrontRank(movedEl, placeBehind ? targetRank - 0.5 : targetRank + 0.5);
+	setFrontRank(movedEl, placeBefore ? targetRank - 0.5 : targetRank + 0.5);
 	normalizeFrontRanks(bayStack);
 	repairBayLayout(bayStack);
 	return true;
@@ -1396,6 +1396,50 @@ export function placeFullFrontBehindIsles(stackEl, bayStackEl) {
 		}
 	}
 	normalizeFrontRanks(bayStackEl);
+	repairBayLayout(bayStackEl);
+	return true;
+}
+
+function resolvePlaceBefore(movedEl, targetEl, clientY, siblings) {
+	const rect = targetEl.getBoundingClientRect();
+	let placeBefore = clientY < rect.top + rect.height / 2;
+	const fromIdx = siblings.indexOf(movedEl);
+	const toIdx = siblings.indexOf(targetEl);
+	if (fromIdx < 0 || toIdx < 0) return placeBefore;
+
+	const wouldNoOp = placeBefore ? fromIdx === toIdx - 1 : fromIdx === toIdx + 1;
+	if (wouldNoOp) placeBefore = !placeBefore;
+	return placeBefore;
+}
+
+export function reorderBothAgainst(movedEl, targetEl, clientY, bayStackEl) {
+	if (!movedEl || !targetEl || !bayStackEl) return false;
+	if (movedEl === targetEl) return false;
+	if (!bayStackEl.contains(targetEl)) return false;
+	if (targetEl.parentElement !== bayStackEl && getStackIsle(targetEl) !== "both") return false;
+
+	const siblings = [...bayStackEl.querySelectorAll(":scope > .hay-stack")];
+	const placeBefore = resolvePlaceBefore(movedEl, targetEl, clientY, siblings);
+
+	applyIsleLayout(movedEl, "both", bayStackEl);
+	if (targetEl.parentElement !== bayStackEl) return false;
+
+	if (placeBefore) bayStackEl.insertBefore(movedEl, targetEl);
+	else targetEl.after(movedEl);
+
+	const targetFront = targetEl.classList.contains("hay-stack--bay-front");
+	if (targetFront) {
+		movedEl.classList.add("hay-stack--bay-front");
+		movedEl.dataset.front = "true";
+		const targetRank = getFrontRank(targetEl);
+		setFrontRank(movedEl, placeBefore ? targetRank - 0.5 : targetRank + 0.5);
+		normalizeFrontRanks(bayStackEl);
+	} else {
+		movedEl.classList.remove("hay-stack--bay-front");
+		movedEl.dataset.front = "false";
+		clearFrontRank(movedEl);
+	}
+
 	repairBayLayout(bayStackEl);
 	return true;
 }

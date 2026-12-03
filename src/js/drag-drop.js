@@ -2,6 +2,7 @@ import {
 	applyIsleLayout,
 	placeStackInContainer,
 	reorderFrontAgainst,
+	reorderBothAgainst,
 	placeFullFrontBehindIsles,
 	placeIsleInFrontOfBoth,
 } from "./dom.js";
@@ -73,18 +74,28 @@ function findStackAtPoint(clientX, clientY, bayStack, excludeEl) {
 	return best;
 }
 
-function findBothInFrontZone(clientX, clientY, bayStack, excludeEl) {
+function findNearestBothStack(clientX, clientY, bayStack, excludeEl, { belowIslesOnly = false } = {}) {
 	const bayRect = bayStack.getBoundingClientRect();
 	if (!pointInRect(clientX, clientY, bayRect)) return null;
 
+	const islesRow = bayStack.querySelector(":scope > .shed__isles");
 	const isleStacks = [...bayStack.querySelectorAll(":scope > .shed__isles .hay-stack")].filter(
 		(stack) => stack !== excludeEl && !stack.classList.contains("hay-stack--dragging"),
 	);
-	const lowestIsleBottom = isleStacks.reduce(
-		(max, stack) => Math.max(max, stack.getBoundingClientRect().bottom),
-		0,
-	);
-	if (isleStacks.length && clientY < lowestIsleBottom - 2) return null;
+
+	if (belowIslesOnly) {
+		const lowestIsleBottom = isleStacks.reduce(
+			(max, stack) => Math.max(max, stack.getBoundingClientRect().bottom),
+			0,
+		);
+		if (isleStacks.length && clientY < lowestIsleBottom - 2) return null;
+	} else if (
+		isleStacks.length
+		&& islesRow
+		&& pointInRect(clientX, clientY, islesRow.getBoundingClientRect())
+	) {
+		return null;
+	}
 
 	const bothStacks = [...bayStack.querySelectorAll(":scope > .hay-stack")].filter(
 		(stack) => stack !== excludeEl && !stack.classList.contains("hay-stack--dragging"),
@@ -103,7 +114,7 @@ function findBothInFrontZone(clientX, clientY, bayStack, excludeEl) {
 			bestDist = dist;
 		}
 	});
-	return best;
+	return bestDist > 120 ? null : best;
 }
 
 function getDropTarget(clientX, clientY, dragContext, stackEl) {
@@ -113,7 +124,9 @@ function getDropTarget(clientX, clientY, dragContext, stackEl) {
 	const isFrontDrag = stackEl?.classList.contains("hay-stack--bay-front");
 	const geoStack =
 		findStackAtPoint(clientX, clientY, bayStack, stackEl)
-		|| (mode === "isle" ? findBothInFrontZone(clientX, clientY, bayStack, stackEl) : null);
+		|| (mode === "isle"
+			? findNearestBothStack(clientX, clientY, bayStack, stackEl, { belowIslesOnly: true })
+			: findNearestBothStack(clientX, clientY, bayStack, stackEl));
 
 	if (mode === "isle") {
 		if (geoStack && geoStack.parentElement === bayStack) {
@@ -135,20 +148,19 @@ function getDropTarget(clientX, clientY, dragContext, stackEl) {
 		return { type: "column", el: targetIsle, container: targetIsle };
 	}
 
-	if (isFrontDrag) {
-		if (geoStack?.classList.contains("hay-stack--bay-front")) {
+	if (geoStack && geoStack.parentElement === bayStack) {
+		if (isFrontDrag && geoStack.classList.contains("hay-stack--bay-front")) {
 			return { type: "front-order", el: geoStack, container: bayStack };
 		}
+		return { type: "both-order", el: geoStack, container: bayStack };
+	}
 
+	if (isFrontDrag) {
 		const el = document.elementFromPoint(clientX, clientY);
 		const targetIsle = el?.closest(".shed__isle");
 		if (targetIsle && bayStack.contains(targetIsle)) {
 			return { type: "front-behind-isles", el: targetIsle, container: bayStack };
 		}
-	}
-
-	if (geoStack && geoStack.parentElement === bayStack) {
-		return { type: "stack", el: geoStack, container: bayStack };
 	}
 
 	const el = document.elementFromPoint(clientX, clientY);
@@ -163,6 +175,10 @@ function getDropTarget(clientX, clientY, dragContext, stackEl) {
 function performDrop(stackEl, target, clientY, dragContext) {
 	if (target.type === "isle-before-both") {
 		return placeIsleInFrontOfBoth(stackEl, target.el, dragContext.bayStack, clientY);
+	}
+
+	if (target.type === "both-order") {
+		return reorderBothAgainst(stackEl, target.el, clientY, dragContext.bayStack);
 	}
 
 	if (target.type === "front-order") {
@@ -315,6 +331,7 @@ export function bindStackDrag(stackEl, { canDrag, onReorder }) {
 		target.el.classList.add(
 			target.type === "stack"
 				|| target.type === "front-order"
+				|| target.type === "both-order"
 				|| target.type === "isle-before-both"
 				? "hay-stack--drop-target"
 				: "shed__isle--drop-target",
