@@ -104,6 +104,16 @@ export function isAdminUser(email) {
 	return role === ROLE_SUPER;
 }
 
+const DEHY_ACCESS_EMAILS = new Set([
+	"nmathis@barr-ag.com",
+	"operations@barr-ag.com",
+]);
+
+export function canAccessDehy(email) {
+	const normalized = (email || currentSession?.email || "").toLowerCase();
+	return DEHY_ACCESS_EMAILS.has(normalized);
+}
+
 export function initAuth(app, onAuthChange) {
 	const auth = createAuth(app);
 	void setPersistence(auth, indexedDBLocalPersistence).catch(() =>

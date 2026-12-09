@@ -6,6 +6,7 @@ import {
 	login,
 	logout,
 	isAdminUser,
+	canAccessDehy,
 	canEditLocation,
 	REQUIRE_AUTH,
 } from "./auth.js";
@@ -446,6 +447,18 @@ function setActiveShedTab(panelId, btn, { bay } = {}, locationId = getCurrentLoc
 	const panelRoot = getLocationPanel(locationId);
 	if (!panelRoot) return;
 
+	const config = getLocationConfig(locationId);
+	const requestedShed =
+		config.sheds.find((shedId) => panelId?.endsWith(`${shedId}-shed-tab`)) || config.defaultShed;
+	if (requestedShed === "dehy" && !canAccessDehy(currentUserEmail)) {
+		const fallbackShed = config.defaultShed || config.sheds.find((shed) => shed !== "dehy");
+		const fallbackBtn = panelRoot.querySelector(`.shed-tabs__btn[data-subtab$="${fallbackShed}-shed-tab"]`);
+		if (fallbackBtn && fallbackBtn !== btn) {
+			setActiveShedTab(fallbackBtn.dataset.subtab, fallbackBtn, { bay }, locationId);
+		}
+		return;
+	}
+
 	panelRoot.querySelectorAll(".shed-tabs__panel").forEach((panel) => {
 		panel.classList.remove("shed-tabs__panel--active");
 	});
@@ -457,11 +470,9 @@ function setActiveShedTab(panelId, btn, { bay } = {}, locationId = getCurrentLoc
 
 	const shedSelect = getScopedElement("shedSelect", locationId);
 	if (shedSelect && panelId) {
-		const config = getLocationConfig(locationId);
-		const shed = config.sheds.find((shedId) => panelId.endsWith(`${shedId}-shed-tab`)) || config.defaultShed;
-		shedSelect.value = shed;
-		saveShedTabPreference(locationId, shed);
-		updateBaySelectForShed(shed, selectedBayOrNull(bay), locationId);
+		shedSelect.value = requestedShed;
+		saveShedTabPreference(locationId, requestedShed);
+		updateBaySelectForShed(requestedShed, selectedBayOrNull(bay), locationId);
 	}
 
 	clearShedScrollLayoutOverride();
@@ -639,11 +650,33 @@ function resolveSelectedStack(locationId, { shed, bay, container } = {}) {
 	return null;
 }
 
-function validateContractProductBinding(type, contract, locationId, excludeStack = null) {
+function listStacksWithContract(locationId, contract) {
+	if (!contract || contract === NO_TAGS_CONTRACT) return [];
+
+	return [...locQueryAll(".hay-stack", locationId)].filter((stack) => {
+		const { contract: stackContract } = parseStackKey(stack.dataset.stackKey || "");
+		return stackContract === contract;
+	});
+}
+
+function formatStackLocationLabel(stackEl, locationId) {
+	const bayStack = stackEl?.closest(".shed__bay-stack");
+	if (!bayStack) return "?";
+	const shed = bayStack.dataset.shed;
+	const bay = bayStack.dataset.bay;
+	const isle = stackEl.dataset.isle || "both";
+	return `${getShedLabel(shed, locationId)} ${formatBayRef(shed, bay, locationId)} (${formatIsleLabel(isle)})`;
+}
+
+function validateContractProductBinding(type, contract, locationId, excludeStacks = null) {
 	if (!contract || contract === NO_TAGS_CONTRACT) return true;
 
+	const excluded = new Set(
+		Array.isArray(excludeStacks) ? excludeStacks : excludeStacks ? [excludeStacks] : [],
+	);
+
 	for (const stack of locQueryAll(".hay-stack", locationId)) {
-		if (stack === excludeStack) continue;
+		if (excluded.has(stack)) continue;
 
 		const { type: stackType, contract: stackContract } = parseStackKey(stack.dataset.stackKey);
 		if (stackContract === contract && stackType !== type) {
@@ -1240,9 +1273,19 @@ function handleHay() {
 		const oldType = getStackType(foundStack);
 		const { contract: oldContract } = parseStackKey(foundStack.dataset.stackKey || "");
 		const newStackKey = formatStackKey(type, contract);
-		const identityChanged = oldType !== type || oldContract !== contract;
+		const typeChanged = oldType !== type;
+		const contractChanged = oldContract !== contract;
+		const identityChanged = typeChanged || contractChanged;
+		const bulkTypeFix =
+			typeChanged
+			&& !contractChanged
+			&& oldContract
+			&& oldContract !== NO_TAGS_CONTRACT;
+		const relatedStacks = bulkTypeFix
+			? listStacksWithContract(locationId, oldContract)
+			: [foundStack];
 
-		if (!validateContractProductBinding(type, contract, locationId, foundStack)) {
+		if (!validateContractProductBinding(type, contract, locationId, relatedStacks)) {
 			return;
 		}
 
@@ -1251,40 +1294,75 @@ function handleHay() {
 			const duplicateStack = findStackInContainer(targetContainer, newStackKey, {
 				rejected: foundRejected,
 			});
-			if (duplicateStack && duplicateStack !== foundStack) {
+			if (
+				duplicateStack
+				&& duplicateStack !== foundStack
+				&& !relatedStacks.includes(duplicateStack)
+			) {
 				alert("A stack with this product and contract already exists in this isle.");
 				return;
 			}
 
 			const changeLines = [];
-			if (oldType !== type) {
+			if (typeChanged) {
 				changeLines.push(`Product: ${getHayTypeLabel(oldType)} → ${getHayTypeLabel(type)}`);
 			}
-			if (oldContract !== contract) {
+			if (contractChanged) {
 				changeLines.push(`Contract: ${oldContract} → ${contract}`);
 			}
-			if (!window.confirm(`Update this stack?\n\n${changeLines.join("\n")}`)) {
+			if (relatedStacks.length > 1) {
+				changeLines.push(
+					`This will update ${relatedStacks.length} stacks with contract #${oldContract}:`,
+				);
+				relatedStacks.forEach((stack) => {
+					changeLines.push(`• ${formatStackLocationLabel(stack, locationId)}`);
+				});
+			}
+			if (!window.confirm(`Update?\n\n${changeLines.join("\n")}`)) {
 				return;
 			}
 		}
 
-		const currentBales = parseInt(foundStack.dataset.bales, 10) || 0;
-		const beforeSnap = captureStackSnapshot(foundStack);
+		const undoPatches = [];
+		const touchedBays = new Set();
+		let selectedBales = parseInt(foundStack.dataset.bales, 10) || 0;
 
-		updateHayStack(foundStack, type, contract, currentBales);
-		applyStackRejected(foundStack, rejected);
-		applyStackFill(foundStack, fill);
-		applyStackFront(foundStack, frontStack);
-		applyStackComment(foundStack, stackComment);
-		applyStackGrade(foundStack, stackGrade);
+		relatedStacks.forEach((stack) => {
+			const bayEl = stack.closest(".shed__bay-stack");
+			const stackShed = bayEl?.dataset.shed || foundShed;
+			const stackBay = bayEl?.dataset.bay ?? foundBay;
+			const stackIsle = stack.dataset.isle || "both";
+			const stackBales = parseInt(stack.dataset.bales, 10) || 0;
+			const beforeSnap = captureStackSnapshot(stack);
+
+			updateHayStack(stack, type, contract, stackBales);
+
+			if (stack === foundStack) {
+				applyStackRejected(stack, rejected);
+				applyStackFill(stack, fill);
+				applyStackFront(stack, frontStack);
+				applyStackComment(stack, stackComment);
+				applyStackGrade(stack, stackGrade);
+				selectedBales = parseInt(stack.dataset.bales, 10) || selectedBales;
+			}
+
+			const afterSnap = captureStackSnapshot(stack);
+			undoPatches.push(
+				makeUndoPatch(stackShed, stackBay, stackIsle, newStackKey, beforeSnap, afterSnap),
+			);
+			if (bayEl) touchedBays.add(bayEl);
+		});
 
 		const updateNotes = [];
 		if (identityChanged) {
-			if (oldType !== type) {
+			if (typeChanged) {
 				updateNotes.push(`${getHayTypeLabel(oldType)} → ${getHayTypeLabel(type)}`);
 			}
-			if (oldContract !== contract) {
+			if (contractChanged) {
 				updateNotes.push(`${oldContract} → ${contract}`);
+			}
+			if (relatedStacks.length > 1) {
+				updateNotes.push(`${relatedStacks.length} stacks`);
 			}
 		}
 		if (rejected) updateNotes.push("Rejected");
@@ -1293,7 +1371,7 @@ function handleHay() {
 		if (stackGrade) updateNotes.push(getStackGradeLabel(stackGrade));
 		const commentNote = stackComment;
 		if (commentNote) updateNotes.push(commentNote);
-		const afterSnap = captureStackSnapshot(foundStack);
+
 		logChange(
 			currentPerson,
 			"Update",
@@ -1302,24 +1380,13 @@ function handleHay() {
 			getBayDisplayNumberForLocation(foundShed, foundBay, locationId),
 			foundIsle,
 			foundShed,
-			currentBales,
+			selectedBales,
 			updateNotes.join(" — ") || "Stack updated",
 			locationId,
-			{
-				undo: [
-					makeUndoPatch(
-						foundShed,
-						foundBay,
-						foundIsle,
-						newStackKey,
-						beforeSnap,
-						afterSnap,
-					),
-				],
-			},
+			{ undo: undoPatches },
 		);
 
-		updateBayStats(stackBayEl);
+		touchedBays.forEach((bayEl) => updateBayStats(bayEl));
 		syncAllShedLayouts();
 		saveState(locationId);
 		resetInventoryForm();
@@ -3117,6 +3184,7 @@ function handleAuthChange(authenticated, person, email = null, options = {}) {
 	setEditMode(authenticated, person, email);
 	updateAuthUI(authenticated, person);
 	syncShedLayoutToggleUI(authenticated, email);
+	syncDehyAccessUI(authenticated, email);
 	syncAdminBackupUI(authenticated, email);
 	refreshAuthGate();
 
@@ -3177,6 +3245,51 @@ function syncShedLayoutToggleUI(authenticated, email) {
 	}
 
 	syncAllShedLayoutsAfterPaint();
+}
+
+function syncDehyAccessUI(authenticated, email) {
+	const allowed = Boolean(authenticated) && canAccessDehy(email);
+
+	document.querySelectorAll('.shed-tabs__btn[data-subtab$="dehy-shed-tab"]').forEach((btn) => {
+		btn.hidden = !allowed;
+	});
+
+	document.querySelectorAll('select[id$="shedSelect"] option[value="dehy"]').forEach((option) => {
+		option.hidden = !allowed;
+		option.disabled = !allowed;
+	});
+
+	LOCATION_IDS.forEach((locationId) => {
+		const config = getLocationConfig(locationId);
+		if (!config.sheds.includes("dehy")) return;
+
+		const panelRoot = getLocationPanel(locationId);
+		if (!panelRoot) return;
+
+		if (allowed) {
+			if (getSavedShedTabs()[locationId] !== "dehy") return;
+			const dehyBtn = panelRoot.querySelector('.shed-tabs__btn[data-subtab$="dehy-shed-tab"]');
+			if (dehyBtn && !dehyBtn.classList.contains("shed-tabs__btn--active")) {
+				setActiveShedTab(dehyBtn.dataset.subtab, dehyBtn, {}, locationId);
+			}
+			return;
+		}
+
+		const dehyPanel = panelRoot.querySelector("#dehy-shed-tab, [id$='dehy-shed-tab']");
+		const onDehy =
+			dehyPanel?.classList.contains("shed-tabs__panel--active")
+			|| getScopedElement("shedSelect", locationId)?.value === "dehy";
+
+		if (!onDehy) return;
+
+		const fallbackShed = config.defaultShed || config.sheds.find((shed) => shed !== "dehy");
+		const fallbackBtn = panelRoot.querySelector(
+			`.shed-tabs__btn[data-subtab$="${fallbackShed}-shed-tab"]`,
+		);
+		if (fallbackBtn) {
+			setActiveShedTab(fallbackBtn.dataset.subtab, fallbackBtn, {}, locationId);
+		}
+	});
 }
 
 function initShedLayoutToggle() {
@@ -3467,9 +3580,12 @@ function initTabs(locationId = getCurrentLocation()) {
 
 	initEmptyBaySelect(locationId);
 
-	const savedShed = getSavedShedForLocation(locationId);
+	let savedShed = getSavedShedForLocation(locationId);
+	if (savedShed === "dehy" && !canAccessDehy(currentUserEmail)) {
+		savedShed = getLocationConfig(locationId).defaultShed;
+	}
 	const savedShedBtn = panelRoot.querySelector(`.shed-tabs__btn[data-subtab$="${savedShed}-shed-tab"]`);
-	if (savedShedBtn) {
+	if (savedShedBtn && !savedShedBtn.hidden) {
 		setActiveShedTab(savedShedBtn.dataset.subtab, savedShedBtn, {}, locationId);
 	} else {
 		updateBaySelectForShed(
